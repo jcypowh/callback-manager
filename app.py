@@ -22,7 +22,7 @@ from fpdf import FPDF
 from requests.auth import HTTPBasicAuth
 from flask import (
     Flask, g, render_template, request, redirect, url_for, flash, session, send_file,
-    send_from_directory, Response
+    send_from_directory, Response, has_request_context
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -73,22 +73,51 @@ def _to_e164(number):
     return '+' + digits
 
 
-def _send_sms(to_number, message, alpha_tag=None):
+def _log_sms(to_number, from_tag, body, status, error=None, purpose=None, task_id=None,
+             provider_id=None, provider_status=None, price=None, raw=None):
+    """Record one SMS attempt. Uses the request's own connection and commits
+    straight away so the record survives even if the caller bails out."""
+    try:
+        db = get_db()
+        db.execute(
+            'INSERT INTO sms_log (created_at, to_number, from_tag, body, status, error, purpose, task_id, '
+            'sent_by_id, provider_message_id, provider_status, price, raw_response) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (datetime.now(timezone.utc).isoformat(), to_number, from_tag, body, status, error, purpose,
+             task_id, session.get('user_id') if has_request_context() else None, provider_id,
+             provider_status, price, (raw or '')[:3000] or None),
+        )
+        db.commit()
+    except Exception:
+        logger.exception('Could not write SMS log')
+
+
+def _send_sms(to_number, message, alpha_tag=None, purpose=None, task_id=None):
     """Send via ClickSend (same API/pattern as review_sender). Returns None on
     success, or an error message string on failure. Pass alpha_tag to override
-    the default sender name (e.g. a patient-facing tag vs. the staff one)."""
+    the default sender name (e.g. a patient-facing tag vs. the staff one).
+
+    ClickSend answers HTTP 200 / response_code SUCCESS for any request it
+    could parse - even when it then refuses to send the message (no credit,
+    bad number, unapproved sender). The real outcome is the per-message
+    status, so that is what decides success here. Every attempt is logged
+    to sms_log either way."""
     username = cfg('clicksend_username')
     api_key = cfg('clicksend_api_key')
-    if not username or not api_key:
-        return 'ClickSend is not set up yet — configure it under Settings first.'
     alpha_tag = alpha_tag or cfg('sms_alpha_tag') or 'CallbackMgr'
+    to_e164 = _to_e164(to_number)
+    if not username or not api_key:
+        error = 'ClickSend is not set up yet — configure it under Settings first.'
+        _log_sms(to_e164, alpha_tag, message, 'failed', error, purpose, task_id)
+        return error
 
     payload = {'messages': [{
         'source': 'sdk',
         'from': alpha_tag,
         'body': message,
-        'to': _to_e164(to_number),
+        'to': to_e164,
     }]}
+    raw_text = ''
     try:
         resp = requests.post(
             'https://rest.clicksend.com/v3/sms/send',
@@ -96,14 +125,30 @@ def _send_sms(to_number, message, alpha_tag=None):
             auth=HTTPBasicAuth(username, api_key),
             timeout=15,
         )
+        raw_text = resp.text
         result = resp.json()
     except Exception as e:
         logger.exception('SMS send failed')
+        _log_sms(to_e164, alpha_tag, message, 'failed', str(e), purpose, task_id, raw=raw_text)
         return str(e)
 
+    msgs = ((result.get('data') or {}).get('messages')) or []
+    first = msgs[0] if msgs else {}
+    provider_status = first.get('status')
+    provider_id = first.get('message_id')
+    price = first.get('message_price')
+    error = None
     if result.get('response_code') != 'SUCCESS':
-        return result.get('response_msg', str(result))
-    return None
+        error = result.get('response_msg') or str(result)
+    elif not msgs:
+        error = 'ClickSend did not confirm the message was queued.'
+    elif str(provider_status or '').upper() != 'SUCCESS':
+        error = f"ClickSend did not send it: {provider_status or 'unknown status'}"
+        if 'CREDIT' in str(provider_status).upper():
+            error += ' - the ClickSend account is out of credit.'
+    _log_sms(to_e164, alpha_tag, message, 'failed' if error else 'sent', error, purpose, task_id,
+             provider_id, provider_status, price, raw_text)
+    return error
 
 
 def _send_email(to_addr, subject, body, attachments=None):
@@ -236,6 +281,24 @@ CREATE TABLE IF NOT EXISTS payments (
     reason TEXT NOT NULL,
     created_at TEXT NOT NULL,
     payroll_run_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS sms_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    to_number TEXT,
+    from_tag TEXT,
+    body TEXT,
+    status TEXT NOT NULL,
+    error TEXT,
+    purpose TEXT,
+    task_id INTEGER,
+    sent_by_id INTEGER,
+    provider_message_id TEXT,
+    provider_status TEXT,
+    price REAL,
+    raw_response TEXT,
+    acknowledged INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS clinic_sessions (
@@ -675,6 +738,7 @@ def inject_globals():
     all_users = []
     unfiled_fax_count = 0
     pending_paid_qa_count = 0
+    sms_failed_recent = 0
     if user:
         all_users = get_db().execute(
             'SELECT id, display_name FROM users WHERE active = 1 ORDER BY display_name'
@@ -686,6 +750,11 @@ def inject_globals():
             pending_paid_qa_count = get_db().execute(
                 "SELECT COUNT(*) AS n FROM paid_questions WHERE status = 'pending_review'"
             ).fetchone()['n']
+            sms_failed_recent = get_db().execute(
+                "SELECT COUNT(*) AS n FROM sms_log WHERE status = 'failed' AND created_at >= ? "
+                "AND COALESCE(acknowledged, 0) = 0",
+                ((datetime.now(timezone.utc) - timedelta(days=14)).isoformat(),),
+            ).fetchone()['n']
     return {
         'current_user': user,
         'outcome_labels': OUTCOME_LABELS,
@@ -694,6 +763,7 @@ def inject_globals():
         'practice_manager_url': cfg('practice_manager_url', '') if user else '',
         'unfiled_fax_count': unfiled_fax_count,
         'pending_paid_qa_count': pending_paid_qa_count,
+        'sms_failed_recent': sms_failed_recent,
     }
 
 
@@ -1326,7 +1396,7 @@ def notify_urgent(task_id):
               "for something that needs action in the next few hours."
     if note:
         message += f' ({note})'
-    error = _send_sms(target['phone_number'], message)
+    error = _send_sms(target['phone_number'], message, purpose='Urgent ping to staff', task_id=task_id)
     if error:
         flash(f'Could not send SMS: {error}', 'danger')
         return redirect(url_for('queue'))
@@ -1372,7 +1442,8 @@ def confirm_appointment(task_id):
         if not message:
             flash('Message cannot be empty.', 'danger')
             return render_template('confirm_appointment.html', task=task, default_message=message)
-        error = _send_sms(task['phone_number'], message, alpha_tag=cfg('patient_sms_alpha_tag', 'DrJeffreyTu'))
+        error = _send_sms(task['phone_number'], message, alpha_tag=cfg('patient_sms_alpha_tag', 'DrJeffreyTu'),
+                          purpose='Appointment confirmation', task_id=task_id)
         if error:
             flash(f'Could not send SMS: {error}', 'danger')
             return render_template('confirm_appointment.html', task=task, default_message=message)
@@ -1419,7 +1490,8 @@ def text_referral_ack(task_id):
         if not message:
             flash('Message cannot be empty.', 'danger')
             return render_template('text_referral_ack.html', task=task, default_message=message)
-        error = _send_sms(phone_number, message, alpha_tag=cfg('patient_sms_alpha_tag', 'DrJeffreyTu'))
+        error = _send_sms(phone_number, message, alpha_tag=cfg('patient_sms_alpha_tag', 'DrJeffreyTu'),
+                          purpose='Referral acknowledgement', task_id=task_id)
         if error:
             flash(f'Could not send SMS: {error}', 'danger')
             return render_template('text_referral_ack.html', task=task, default_message=message)
@@ -1825,7 +1897,8 @@ def text_patient(task_id):
         if not message:
             flash('Message cannot be empty.', 'danger')
             return render_template('text_patient.html', task=task, default_message=message)
-        error = _send_sms(phone_number, message, alpha_tag=cfg('patient_sms_alpha_tag', 'DrJeffreyTu'))
+        error = _send_sms(phone_number, message, alpha_tag=cfg('patient_sms_alpha_tag', 'DrJeffreyTu'),
+                          purpose='Text to patient', task_id=task_id)
         if error:
             flash(f'Could not send SMS: {error}', 'danger')
             return render_template('text_patient.html', task=task, default_message=message)
@@ -2162,6 +2235,103 @@ def log_time_page():
         (user['id'],),
     ).fetchall()
     return render_template('log_time.html', user=user, totals=totals, recent=recent)
+
+
+SMS_FAIL_WORDS = ('FAIL', 'INSUFFICIENT', 'INVALID', 'UNAPPROVED', 'NOT_ENABLED', 'ERROR', 'UNDELIVER',
+                  'CANCEL', 'REJECT', 'BLOCK')
+
+
+def _import_clicksend_history(db, days=60, max_pages=5):
+    """Pull ClickSend's own record of what it handled and add anything not yet
+    in sms_log. This is how messages sent before logging existed (or sent from
+    anywhere else on the account) show up. Returns (added, error_or_None)."""
+    username, api_key = cfg('clicksend_username'), cfg('clicksend_api_key')
+    if not username or not api_key:
+        return 0, 'ClickSend is not set up yet - configure it under Settings first.'
+    known = {r['provider_message_id'] for r in db.execute(
+        'SELECT provider_message_id FROM sms_log WHERE provider_message_id IS NOT NULL').fetchall()}
+    now = datetime.now(timezone.utc)
+    date_from = int((now - timedelta(days=days)).timestamp())
+    added = 0
+    for page in range(1, max_pages + 1):
+        try:
+            resp = requests.get(
+                'https://rest.clicksend.com/v3/sms/history',
+                params={'date_from': date_from, 'date_to': int(now.timestamp()), 'page': page, 'limit': 100},
+                auth=HTTPBasicAuth(username, api_key), timeout=20,
+            )
+            data = resp.json()
+        except Exception as e:
+            logger.exception('ClickSend history fetch failed')
+            return added, str(e)
+        if resp.status_code != 200:
+            return added, data.get('response_msg') or f'ClickSend answered HTTP {resp.status_code}.'
+        items = ((data.get('data') or {}).get('data')) or []
+        for it in items:
+            mid = it.get('message_id')
+            if not mid or mid in known:
+                continue
+            status_text = str(it.get('status') or it.get('status_text') or '')
+            failed = any(w in status_text.upper() for w in SMS_FAIL_WORDS)
+            try:
+                when = datetime.fromtimestamp(int(it.get('date')), timezone.utc).isoformat()
+            except (TypeError, ValueError):
+                when = now.isoformat()
+            db.execute(
+                'INSERT INTO sms_log (created_at, to_number, from_tag, body, status, error, purpose, '
+                'provider_message_id, provider_status, price, raw_response) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (when, it.get('to'), it.get('from'), it.get('body'), 'failed' if failed else 'sent',
+                 f'ClickSend reports: {status_text}' if failed else None, 'From ClickSend history', mid,
+                 status_text, it.get('message_price'), str(it)[:3000]),
+            )
+            known.add(mid)
+            added += 1
+        if len(items) < 100:
+            break
+    db.commit()
+    return added, None
+
+
+@app.route('/sms-log', methods=['GET', 'POST'])
+def sms_log_page():
+    if session.get('role') not in FULL_ACCESS_ROLES:
+        flash('Only Dr Tu or Sally can see the SMS log.', 'warning')
+        return redirect(url_for('queue'))
+    db = get_db()
+    if request.method == 'POST':
+        action = request.form.get('action')
+        if action == 'ack':
+            db.execute("UPDATE sms_log SET acknowledged = 1 WHERE status = 'failed'")
+            db.commit()
+            flash('Marked all failed messages as seen. They stay in the log.', 'success')
+        elif action == 'sync':
+            added, error = _import_clicksend_history(db)
+            if error:
+                flash(f'Could not read ClickSend history: {error}'
+                      + (f' ({added} added before that.)' if added else ''), 'danger')
+            else:
+                flash(f'Checked ClickSend history: {added} message(s) added to the log.', 'success')
+        return redirect(url_for('sms_log_page', filter=request.args.get('filter')))
+
+    only_failed = request.args.get('filter') == 'failed'
+    rows = db.execute(
+        "SELECT l.*, u.display_name AS sender_name FROM sms_log l LEFT JOIN users u ON u.id = l.sent_by_id "
+        + ("WHERE l.status = 'failed' " if only_failed else '')
+        + "ORDER BY l.created_at DESC LIMIT 300"
+    ).fetchall()
+    entries = []
+    for r in rows:
+        e = dict(r)
+        e['when'] = _parse_iso(r['created_at']).astimezone(SYDNEY_TZ).strftime('%d %b %Y %I:%M %p').lstrip('0')
+        entries.append(e)
+    since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    counts = db.execute(
+        "SELECT COALESCE(SUM(status = 'sent'), 0) AS sent, COALESCE(SUM(status = 'failed'), 0) AS failed "
+        "FROM sms_log WHERE created_at >= ?", (since,)
+    ).fetchone()
+    return render_template('sms_log.html', entries=entries, only_failed=only_failed,
+                           sent_30=counts['sent'], failed_30=counts['failed'])
 
 
 def _clinic_staff(db):
@@ -3090,6 +3260,7 @@ def admin_settings():
                 error = _send_sms(
                     test_to,
                     'Callback Manager test SMS - if you got this, urgent notifications work. Ignore.',
+                    purpose='Test SMS',
                 )
                 if error:
                     flash(f'Test SMS failed: {error}', 'danger')

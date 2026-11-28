@@ -67,6 +67,7 @@
           <ul class="dropdown-menu">
             <li><a class="dropdown-item" href="{{ url_for('admin_users') }}">Users</a></li>
             <li><a class="dropdown-item" href="{{ url_for('email_templates_page') }}">Email Templates</a></li>
+            <li><a class="dropdown-item" href="{{ url_for('sms_log_page') }}">SMS Log {% if sms_failed_recent %}<span class="badge bg-danger">{{ sms_failed_recent }}</span>{% endif %}</a></li>
             <li><a class="dropdown-item" href="{{ url_for('admin_settings') }}">Settings</a></li>
           </ul>
         </li>
@@ -99,6 +100,13 @@
 </nav>
 {% endif %}
 <div class="container-fluid py-3">
+  {% if sms_failed_recent and request.endpoint != 'sms_log_page' %}
+  <div class="alert alert-danger d-flex flex-wrap align-items-center gap-2" role="alert">
+    <strong><i class="fa-solid fa-triangle-exclamation"></i> {{ sms_failed_recent }} text message{{ 's' if sms_failed_recent != 1 }} failed to send recently.</strong>
+    <span>Patients may not have received them - check the ClickSend balance.</span>
+    <a class="btn btn-sm btn-danger ms-auto" href="{{ url_for('sms_log_page', filter='failed') }}">See the SMS log</a>
+  </div>
+  {% endif %}
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% if messages %}
       {% for category, message in messages %}

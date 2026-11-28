@@ -1,0 +1,59 @@
+{% extends 'base.html' %}
+{% block title %}SMS log — Callback Manager{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
+  <div>
+    <h3 class="mb-1">SMS log</h3>
+    <p class="text-muted small mb-0">
+      Every text this app has tried to send, and whether ClickSend actually accepted it. Last 30 days:
+      <strong class="text-success">{{ sent_30 }} sent</strong>,
+      <strong class="{{ 'text-danger' if failed_30 else 'text-muted' }}">{{ failed_30 }} failed</strong>.
+    </p>
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    <a class="btn btn-sm {{ 'btn-outline-secondary' if only_failed else 'btn-secondary' }}" href="{{ url_for('sms_log_page') }}">All</a>
+    <a class="btn btn-sm {{ 'btn-danger' if only_failed else 'btn-outline-danger' }}" href="{{ url_for('sms_log_page', filter='failed') }}">Failed only</a>
+    <form method="post" class="d-inline"><input type="hidden" name="action" value="sync">
+      <button class="btn btn-sm btn-outline-primary" title="Ask ClickSend for its own record of the last 60 days and add anything missing">
+        <i class="fa-solid fa-rotate"></i> Check ClickSend history
+      </button>
+    </form>
+    {% if failed_30 %}
+    <form method="post" class="d-inline"><input type="hidden" name="action" value="ack">
+      <button class="btn btn-sm btn-outline-secondary">Mark failures as seen</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+
+<div class="alert alert-light border small">
+  "Sent" means ClickSend accepted the message for delivery. If texts stop arriving, check the ClickSend balance first -
+  an out-of-credit account shows here as <strong>failed</strong>.
+</div>
+
+{% if not entries %}
+<p class="text-muted">{{ 'No failed messages.' if only_failed else 'Nothing logged yet. Texts sent from now on will appear here.' }}</p>
+{% else %}
+<div class="table-responsive">
+<table class="table table-sm bg-white align-middle">
+  <thead><tr><th>When (Sydney)</th><th>To</th><th>What</th><th>Message</th><th>Result</th></tr></thead>
+  <tbody>
+    {% for e in entries %}
+    <tr class="{{ 'table-danger' if e.status == 'failed' }}">
+      <td class="text-nowrap small">{{ e.when }}{% if e.sender_name %}<div class="text-muted">{{ e.sender_name }}</div>{% endif %}</td>
+      <td class="text-nowrap small">{{ e.to_number or '—' }}{% if e.from_tag %}<div class="text-muted">from {{ e.from_tag }}</div>{% endif %}</td>
+      <td class="small">{{ e.purpose or '—' }}{% if e.task_id %}<div class="text-muted">task #{{ e.task_id }}</div>{% endif %}</td>
+      <td class="small" style="max-width:420px; white-space:pre-wrap;">{{ e.body }}</td>
+      <td class="small">
+        {% if e.status == 'sent' %}<span class="badge bg-success">sent</span>{% else %}<span class="badge bg-danger">failed</span>{% endif %}
+        {% if e.error %}<div class="text-danger fw-semibold">{{ e.error }}</div>{% endif %}
+        {% if e.provider_status and e.status == 'sent' %}<div class="text-muted">{{ e.provider_status }}</div>{% endif %}
+        {% if e.price %}<div class="text-muted">${{ '%.4f'|format(e.price|float) }}</div>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+{% endblock %}
