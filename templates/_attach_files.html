@@ -1,0 +1,57 @@
+<div class="mb-3">
+  <label class="form-label" for="file-picker">Attach files from your computer (optional)</label>
+  <input type="file" name="files" id="file-picker" class="form-control" multiple>
+  <ul class="list-group mt-2" id="file-list"></ul>
+  <div class="form-text" id="file-help">Any type - PDF, Word, photos and so on. Up to 18 MB in total.</div>
+</div>
+<script>
+(function () {
+  var picker = document.getElementById('file-picker');
+  var list = document.getElementById('file-list');
+  var help = document.getElementById('file-help');
+  var limit = 18 * 1024 * 1024;
+  var chosen = [];
+
+  function size(n) { return n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB'; }
+
+  function total() { return chosen.reduce(function (sum, f) { return sum + f.size; }, 0); }
+
+  function render() {
+    var dt = new DataTransfer();
+    chosen.forEach(function (f) { dt.items.add(f); });
+    picker.files = dt.files;
+    list.innerHTML = '';
+    chosen.forEach(function (f, i) {
+      var li = document.createElement('li');
+      li.className = 'list-group-item d-flex justify-content-between align-items-center py-1 small';
+      var name = document.createElement('span');
+      name.textContent = f.name + ' (' + size(f.size) + ')';
+      var remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn btn-sm btn-link text-danger p-0';
+      remove.textContent = 'Remove';
+      remove.addEventListener('click', function () { chosen.splice(i, 1); render(); });
+      li.appendChild(name);
+      li.appendChild(remove);
+      list.appendChild(li);
+    });
+    var tooBig = total() > limit;
+    help.className = 'form-text' + (tooBig ? ' text-danger fw-semibold' : '');
+    help.textContent = tooBig ? 'Too big to email: ' + size(total()) + ' (limit 18 MB). Remove a file.'
+                              : 'Any type - PDF, Word, photos and so on. Up to 18 MB in total.';
+  }
+
+  // picking again adds to the list, so files can come from different folders
+  picker.addEventListener('change', function () {
+    Array.prototype.forEach.call(picker.files, function (f) {
+      var dup = chosen.some(function (c) { return c.name === f.name && c.size === f.size; });
+      if (!dup) { chosen.push(f); }
+    });
+    render();
+  });
+
+  document.getElementById('email-form').addEventListener('submit', function (e) {
+    if (total() > limit) { e.preventDefault(); help.scrollIntoView({ block: 'center' }); }
+  });
+})();
+</script>

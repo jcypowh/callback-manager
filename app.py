@@ -6,6 +6,7 @@ import base64
 import sqlite3
 import logging
 import smtplib
+import mimetypes
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.base import MIMEBase
@@ -151,10 +152,26 @@ def _send_sms(to_number, message, alpha_tag=None, purpose=None, task_id=None):
     return error
 
 
+# Gmail rejects messages over 25 MB, and attachments grow by about a third
+# once encoded for email - so this is the real ceiling on the files themselves.
+MAX_ATTACH_BYTES = 18 * 1024 * 1024
+
+
+def _uploaded_attachments(field='files'):
+    """Files picked from the user's own computer, as (bytes, filename) pairs.
+    They are only held for this send - nothing is saved on the server."""
+    out = []
+    for f in request.files.getlist(field):
+        name = re.sub(r'[\x00-\x1f"]', '', (f.filename or '').replace('\\', '/').split('/')[-1]).strip()
+        if name:
+            out.append((f.read(), name))
+    return out
+
+
 def _send_email(to_addr, subject, body, attachments=None):
     """Send via the practice's Gmail (SMTP, same app-password used for reading
-    Solium mail). attachments is a list of (path, filename) pairs. Returns None
-    on success, or an error message string on failure."""
+    Solium mail). attachments is a list of (path or bytes, filename) pairs.
+    Returns None on success, or an error message string on failure."""
     gmail_address = cfg('gmail_address')
     gmail_password = cfg('gmail_app_password')
     if not gmail_address or not gmail_password:
@@ -166,16 +183,22 @@ def _send_email(to_addr, subject, body, attachments=None):
     msg['Subject'] = subject
     msg.attach(MIMEText(body, 'plain'))
 
-    for attachment_path, attachment_name in (attachments or []):
-        with open(attachment_path, 'rb') as f:
-            part = MIMEBase('application', 'pdf')
-            part.set_payload(f.read())
+    total = 0
+    for source, attachment_name in (attachments or []):
+        data = source if isinstance(source, bytes) else Path(source).read_bytes()
+        total += len(data)
+        if total > MAX_ATTACH_BYTES:
+            return (f'The attachments are too big to email (limit {MAX_ATTACH_BYTES // (1024 * 1024)} MB in total). '
+                    'Remove some, or send them in two emails.')
+        ctype = mimetypes.guess_type(attachment_name)[0] or 'application/octet-stream'
+        part = MIMEBase(*ctype.split('/', 1))
+        part.set_payload(data)
         encoders.encode_base64(part)
-        part.add_header('Content-Disposition', f'attachment; filename="{attachment_name}"')
+        part.add_header('Content-Disposition', 'attachment', filename=attachment_name)
         msg.attach(part)
 
     try:
-        with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=15) as smtp:
+        with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=120 if total > 1024 * 1024 else 30) as smtp:
             smtp.login(gmail_address, gmail_password)
             smtp.send_message(msg)
     except Exception as e:
@@ -1967,6 +1990,7 @@ def email_task(task_id):
             else:
                 missing.append(display_name)
 
+        attachments += _uploaded_attachments()
         error = _send_email(to_addr, subject, body, attachments)
         if error:
             flash(f'Could not send email: {error}', 'danger')
@@ -2040,6 +2064,7 @@ def compose_email():
             else:
                 missing.append(display_name)
 
+        attachments += _uploaded_attachments()
         error = _send_email(to_addr, subject, body, attachments)
         if error:
             flash(f'Could not send email: {error}', 'danger')

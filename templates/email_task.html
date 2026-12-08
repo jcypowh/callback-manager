@@ -25,20 +25,20 @@
 </div>
 {% endif %}
 
-<form method="post" class="card p-3" style="max-width:600px;" id="email-form">
+<form method="post" enctype="multipart/form-data" class="card p-3" style="max-width:600px;" id="email-form">
   <div class="mb-3">
     <label class="form-label">To (patient's email)</label>
-    <input type="email" name="to" class="form-control" required>
+    <input type="email" name="to" class="form-control" value="{{ request.form.get('to', '') }}" required>
   </div>
   <div class="mb-3">
     <label class="form-label">Subject</label>
-    <input type="text" name="subject" id="subject-field" class="form-control" required>
+    <input type="text" name="subject" id="subject-field" class="form-control" value="{{ request.form.get('subject', '') }}" required>
   </div>
   <div class="mb-3">
     <label class="form-label">Message</label>
-    <textarea name="body" id="body-field" class="form-control" rows="6" required>Dear {{ task.patient_name or '' }},
+    <textarea name="body" id="body-field" class="form-control" rows="6" required>{% if request.form.get('body') %}{{ request.form.get('body') }}{% else %}Dear {{ task.patient_name or '' }},
 
-</textarea>
+{% endif %}</textarea>
   </div>
   <div class="mb-3">
     <label class="form-label">Attach documents (optional, tick as many as you need)</label>
@@ -81,6 +81,7 @@
     </div>
   </div>
   {% endif %}
+  {% include '_attach_files.html' %}
   <button type="submit" class="btn btn-primary">Send email</button>
   <a href="{{ url_for('queue') }}" class="btn btn-outline-secondary">Cancel</a>
 </form>
