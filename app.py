@@ -3566,9 +3566,9 @@ def fax_inbox_page():
 
 @app.route('/fax-inbox/archive')
 def fax_archive_page():
-    if session.get('role') not in FULL_ACCESS_ROLES:
-        flash('Only Dr Tu or Sally can access the fax archive.', 'warning')
-        return redirect(url_for('queue'))
+    """Everyone who logs in as a person can look documents up here (read-only
+    for staff); only Dr Tu/Sally get the management controls."""
+    is_full = session.get('role') in FULL_ACCESS_ROLES
     db = get_db()
     q = request.args.get('q', '').strip()
     cat = request.args.get('cat', '').strip()
@@ -3587,7 +3587,7 @@ def fax_archive_page():
         "AND (patient_name IS NULL OR patient_name = '')"
     ).fetchone()['n']
 
-    linked_task_ids = [f['linked_task_id'] for f in filed if f['linked_task_id']]
+    linked_task_ids = [f['linked_task_id'] for f in filed if f['linked_task_id']] if is_full else []
     task_info = {}
     if linked_task_ids:
         placeholders = ','.join('?' * len(linked_task_ids))
@@ -3599,20 +3599,24 @@ def fax_archive_page():
             task_info[row['id']] = {'status': row['status'], 'claimed_by_name': row['claimed_by_name']}
     assign_targets = db.execute(
         "SELECT id, display_name FROM users WHERE active = 1 ORDER BY display_name"
-    ).fetchall()
+    ).fetchall() if is_full else []
 
-    return render_template('fax_archive.html', faxes=filed, categories=FAX_CATEGORIES, q=q, cat=cat,
+    return render_template('fax_archive.html', is_full=is_full, faxes=filed, categories=FAX_CATEGORIES, q=q, cat=cat,
                             missing_name_count=missing_name_count, has_ai_key=bool(cfg('anthropic_api_key')),
                             ai_batch_size=AI_BATCH_SIZE, task_info=task_info, assign_targets=assign_targets)
 
 
 @app.route('/fax-inbox/<int:fax_id>/view')
 def view_fax(fax_id):
-    if session.get('role') not in FULL_ACCESS_ROLES:
-        flash('Only Dr Tu or Sally can access the fax inbox.', 'warning')
-        return redirect(url_for('queue'))
     db = get_db()
-    fax = db.execute('SELECT pdf_filename FROM fax_documents WHERE id = ?', (fax_id,)).fetchone()
+    # Staff can open anything that has been filed (referral, radiology, pathology,
+    # correspondence) - not the unfiled inbox, and not deleted documents.
+    if session.get('role') in FULL_ACCESS_ROLES:
+        fax = db.execute('SELECT pdf_filename FROM fax_documents WHERE id = ?', (fax_id,)).fetchone()
+    else:
+        fax = db.execute(
+            'SELECT pdf_filename FROM fax_documents WHERE id = ? AND category IS NOT NULL AND dismissed_at IS NULL',
+            (fax_id,)).fetchone()
     if not fax or not fax['pdf_filename']:
         flash('Fax not found.', 'warning')
         return redirect(url_for('fax_inbox_page'))

@@ -5,7 +5,7 @@
 <p class="text-muted small mb-3">
   Every filed pathology, radiology, referral, and correspondence letter in one central, searchable
   place — including referrals filed straight from a callback task.
-  <a href="{{ url_for('fax_inbox_page') }}">Back to Fax Inbox</a>
+  {% if is_full %}<a href="{{ url_for('fax_inbox_page') }}">Back to Fax Inbox</a>{% endif %}
 </p>
 
 <form method="get" class="mb-3 d-flex gap-2" style="max-width:600px;">
@@ -19,7 +19,7 @@
   <button class="btn btn-outline-primary">Search</button>
 </form>
 
-{% if missing_name_count and has_ai_key %}
+{% if is_full and missing_name_count and has_ai_key %}
 <form method="post" action="{{ url_for('ai_fill_archive_names') }}" class="mb-3"
       onsubmit="return confirm('Run AI on the next {{ [missing_name_count, ai_batch_size]|min }} filed documents missing a patient name?');">
   <button class="btn btn-dark">
@@ -33,7 +33,7 @@
 <p class="text-muted">{{ 'No matches.' if (q or cat) else 'Nothing filed yet.' }}</p>
 {% else %}
 <table class="table table-sm bg-white align-middle">
-  <thead><tr><th>Filed</th><th>Patient</th><th>Category</th><th>Source</th><th>Notes</th><th>Booking status</th><th></th></tr></thead>
+  <thead><tr><th>Filed</th><th>Patient</th><th>Category</th><th>Source</th><th>Notes</th>{% if is_full %}<th>Booking status</th>{% endif %}<th></th></tr></thead>
   <tbody>
     {% for f in faxes %}
     {% set info = task_info.get(f.linked_task_id) %}
@@ -45,6 +45,7 @@
         {% if f.source == 'email' %}Email{% elif f.source == 'task' %}Callback task{% else %}Fax{% endif %}
       </td>
       <td class="small">{{ f.notes or '' }}</td>
+      {% if is_full %}
       <td class="small">
         {% if not info %}
         <span class="text-muted">—</span>
@@ -70,14 +71,17 @@
           </form>
         {% endif %}
       </td>
+      {% endif %}
       <td class="text-nowrap">
         <a href="{{ url_for('view_fax', fax_id=f.id) }}" target="_blank" class="btn btn-sm btn-outline-primary">View PDF</a>
+        {% if is_full %}
         <form method="post" action="{{ url_for('delete_fax', fax_id=f.id) }}" class="d-inline"
               onsubmit="return confirm('{% if f.linked_task_id %}Delete this from the archive? The callback task it created is not affected.{% else %}Delete this document entirely? This can\'t be undone.{% endif %}');">
           <button class="btn btn-sm btn-outline-danger" title="Delete - filed by mistake">
             <i class="fa-solid fa-trash"></i>
           </button>
         </form>
+        {% endif %}
       </td>
     </tr>
     {% endfor %}
