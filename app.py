@@ -1260,18 +1260,12 @@ def queue():
 
     sources = sorted({t['source_label'] for t in tasks if t['source_label']})
     untouched_count = mine_count = 0
-    if is_delegate:
-        # A delegate can only hand back to (or ask) a full-access person, never
-        # sideways to another delegate.
-        handoff_targets = db.execute(
-            "SELECT id, display_name FROM users WHERE active = 1 AND role IN ('admin', 'actioneer') "
-            "ORDER BY display_name"
-        ).fetchall()
-    else:
-        handoff_targets = db.execute(
-            "SELECT id, display_name FROM users WHERE active = 1 AND id != ? ORDER BY display_name",
-            (session['user_id'],),
-        ).fetchall()
+    # Anyone can hand a task to anyone else (staff to staff, or back to Dr Tu / Sally).
+    handoff_targets = db.execute(
+        "SELECT id, display_name FROM users WHERE active = 1 AND id != ? ORDER BY display_name",
+        (session['user_id'],),
+    ).fetchall()
+    if not is_delegate:
         untouched_count = db.execute("SELECT COUNT(*) AS n FROM tasks WHERE status = 'open'").fetchone()['n']
         mine_count = db.execute(
             "SELECT COUNT(*) AS n FROM tasks WHERE status = 'claimed' AND claimed_by_id = ?",
@@ -1296,6 +1290,74 @@ def queue():
         has_ai_key=bool(cfg('anthropic_api_key')),
         clinic_panel=_clinic_panel(db, current_user()),
     )
+
+
+@app.route('/task/new', methods=['GET', 'POST'])
+def new_task():
+    """Any logged-in person can raise a task themselves - e.g. "Move the 4/2/27
+    endoscopy patient to another date". It lands as an ordinary task: it starts
+    in the creator's own box (or someone else's, or the unassigned pool for Dr
+    Tu / Sally), and can then be handed on, asked about, timed and resolved
+    like any other."""
+    db = get_db()
+    user = current_user()
+    people = db.execute(
+        "SELECT id, display_name FROM users WHERE active = 1 AND id != ? ORDER BY display_name", (user['id'],)
+    ).fetchall()
+
+    if request.method == 'POST':
+        title = request.form.get('title', '').strip()
+        details = request.form.get('details', '').strip()
+        assign_to = request.form.get('assign_to', 'me')
+        if not title:
+            flash('Give the task a title - what it is about.', 'danger')
+            return render_template('new_task.html', people=people, user=user)
+
+        owner = None
+        if assign_to == 'me':
+            owner = user
+        elif assign_to != 'pool':
+            owner = db.execute('SELECT * FROM users WHERE id = ? AND active = 1', (assign_to,)).fetchone()
+            if not owner:
+                flash('Choose who the task is for.', 'danger')
+                return render_template('new_task.html', people=people, user=user)
+
+        minutes_val = None
+        raw_minutes = request.form.get('minutes', '').strip()
+        if raw_minutes:
+            try:
+                minutes_val = float(raw_minutes)
+                if minutes_val <= 0:
+                    raise ValueError
+            except ValueError:
+                flash('Minutes needs to be a number above zero.', 'danger')
+                return render_template('new_task.html', people=people, user=user)
+
+        now = datetime.now(timezone.utc).isoformat()
+        cur = db.execute(
+            'INSERT INTO tasks (created_at, patient_name, message_text, source_label, intake_kind, status, '
+            'claimed_by_id, claimed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            (now, title, details or None, f"Staff task - {user['display_name']}", 'staff_task',
+             'claimed' if owner else 'open', owner['id'] if owner else None, now if owner else None),
+        )
+        task_id = cur.lastrowid
+        if not owner:
+            where = 'left unassigned for Dr Tu / Sally'
+        elif owner['id'] == user['id']:
+            where = 'kept by them'
+        else:
+            where = f"assigned to {owner['display_name']}"
+        db.execute(
+            'INSERT INTO task_notes (task_id, author_id, created_at, note) VALUES (?, ?, ?, ?)',
+            (task_id, user['id'], now, f"Task created by {user['display_name']} ({where})."),
+        )
+        _log_time(db, task_id, user, minutes_val, now)
+        db.commit()
+        flash('Task created' + (' and put in your box.' if owner and owner['id'] == user['id']
+                                else f" - {where}."), 'success')
+        return redirect(url_for('queue', view='mine' if owner and owner['id'] == user['id'] else None))
+
+    return render_template('new_task.html', people=people, user=user)
 
 
 @app.route('/task/<int:task_id>/claim', methods=['POST'])
@@ -1355,8 +1417,8 @@ def handoff_task(task_id):
     if not target:
         flash('Choose who to hand this off to.', 'warning')
         return redirect(back)
-    if user['role'] == 'delegate' and target['role'] not in FULL_ACCESS_ROLES:
-        flash('You can only hand off to Dr Tu or Sally.', 'warning')
+    if target['id'] == user['id']:
+        flash('Choose someone else to hand this to.', 'warning')
         return redirect(back)
 
     minutes_val, error = _parse_minutes(user, request.form.get('minutes'))

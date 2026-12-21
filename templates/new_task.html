@@ -1,0 +1,44 @@
+{% extends 'base.html' %}
+{% block title %}New task — Callback Manager{% endblock %}
+{% block content %}
+<h3 class="mb-1">New task</h3>
+<p class="text-muted small mb-3">
+  Something that needs doing - e.g. "Move the 4/2/27 endoscopy patient to another date". It becomes a normal task:
+  it can be handed on, asked about, timed and resolved like any other.
+</p>
+
+<form method="post" class="card p-3" style="max-width:600px;">
+  <div class="mb-3">
+    <label class="form-label" for="title">What is it about? (title)</label>
+    <input type="text" name="title" id="title" class="form-control" maxlength="200" required autofocus
+           value="{{ request.form.get('title', '') }}" placeholder="e.g. Move the 4/2/27 endoscopy patient to another date">
+  </div>
+  <div class="mb-3">
+    <label class="form-label" for="details">Details (optional)</label>
+    <textarea name="details" id="details" class="form-control" rows="4"
+              placeholder="Anything that helps whoever picks it up">{{ request.form.get('details', '') }}</textarea>
+  </div>
+  <div class="mb-3">
+    <label class="form-label" for="assign_to">Who is it for?</label>
+    <select name="assign_to" id="assign_to" class="form-select">
+      {% set chosen = request.form.get('assign_to', 'me') %}
+      <option value="me" {{ 'selected' if chosen == 'me' }}>Me - I'll work on it</option>
+      {% for p in people %}
+      <option value="{{ p.id }}" {{ 'selected' if chosen == p.id|string }}>{{ p.display_name }}</option>
+      {% endfor %}
+      <option value="pool" {{ 'selected' if chosen == 'pool' }}>Nobody yet - leave it for Dr Tu / Sally to pick up</option>
+    </select>
+  </div>
+  {% if user.hourly_rate %}
+  <div class="mb-3">
+    <label class="form-label" for="minutes">Time spent so far (minutes, optional)</label>
+    <input type="number" name="minutes" id="minutes" class="form-control" min="0" step="0.01"
+           value="{{ request.form.get('minutes', '') }}" placeholder="You can also log time later, as you work on it">
+  </div>
+  {% endif %}
+  <div>
+    <button class="btn btn-primary">Create task</button>
+    <a href="{{ url_for('queue') }}" class="btn btn-outline-secondary">Cancel</a>
+  </div>
+</form>
+{% endblock %}
